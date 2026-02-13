@@ -4,85 +4,57 @@ from typing import Dict, Any
 def get_config():
     """
     Returns:
-        A static dictionary of model configuration variables:
-            batch_size (int): batch size of the model
-            num_epochs (int): number of epochs of the model
-            learning_rate (float): learning rate of the model
-            context_size (int): maximum allowed sentence length (in tokens)
-            model_dimension (int): dimension of the embedding vector space
-            source_language (str): original language of the sentences, as a language code
-            target_language (str): translated language of the sentences, as a language code
-            model_folder (str): folder in which the weights will be saved
-            model_basename (str): name of the model
-            preload (int | None): epoch from which to load the weights
-            tokenizer_file: files where the tokenizers are stored
-            experiment_name: tensorboard experiment name
-            seed: (int | None): seed of the model
+        A static dictionary of model configuration variables for movie synopsis generation.
+        Title -> Synopsis generation.
     """
     return {
-        "batch_size": 64,
-        "num_epochs": 100,
-        "learning_rate": 3 * 10**-4,
-        "context_size": 64,
-        "model_dimension": 128,
-        "source_language": "en",
-        "target_language": "asl",
+        # Training parameters
+        "batch_size": 8,
+        "num_epochs": 60,
+        "learning_rate": 1e-4,
+        
+        # Model architecture
+        "context_size": 256,           # Max sequence length
+        "model_dimension": 512,        # Embedding dimension
+        "number_of_blocks": 6,         # Transformer layers
+        "heads": 8,                    # Attention heads
+        "feed_forward_dimension": 2048,
+        "dropout": 0.1,
+        
+        # Tokenizer settings
+        "min_frequency": 2,
+        "vocab_size": 15000,
+        
+        # Paths
         "model_folder": "weights",
-        "model_basename": "english_to_gloss_",
-        "preload": None,
-        "tokenizer_file": "tokenizer_{0}.json",
-        "experiment_name": "runs/english_to_gloss",
+        "model_basename": "movie_synopsis_",
+        "preload": None,               # Set to "latest" or epoch number to resume
+        "tokenizer_file": "tokenizer.json",
+        "experiment_name": "runs/movie_synopsis",
+        
+        # Dataset settings
+        "dataset_path": "dataset/movies_plots.csv",
+        "max_movies": None,            # None = use all movies
+        
+        # Misc
         "seed": 561
     }
 
-def get_weights_file_path(
-        config, 
-        epoch: str
-    ) -> str:
-    """
-    Get the saved model weights from a file.
-
-    Args:
-        config: Config file.
-        epoch (str): Epoch from which to load the weights.
-
-    Returns:
-        str: Path to the saved weights of the model.
-    """
-
-    # Find the appropriate file.
+def get_weights_file_path(config, epoch: str) -> str:
+    """Get the saved model weights path for a specific epoch."""
     model_folder = config['model_folder']
     model_basename = config['model_basename']
     model_filename = f"{model_basename}{epoch}.pt"
-
-    return str(Path('.') / model_folder / model_filename)
+    return str(Path(model_folder) / model_filename)
 
 def get_latest_weights(config) -> str:
-    """
-    Get the latest saved model weights from a folder.
-
-    Args:
-        config: Config file.
-
-    Returns:
-        str: Path to the latest saved weights of the model.
-    """
-
-    # Find all the files in the folder.
+    """Get the latest saved model weights from a folder."""
     model_folder = config['model_folder']
     model_basename = config['model_basename']
-    model_filename = f"{model_basename}*"
-    model_filenames = list(Path(model_folder).glob(model_filename))
-
-    # If the folder is empty then there is nothing to return.
-    if len(model_filenames) == 0:
+    model_files = list(Path(model_folder).glob(f"{model_basename}*.pt"))
+    
+    if len(model_files) == 0:
         return None
     
-    # Define a key for sorting. Extracts the epoch int from the filename.
-    def extract_epoch(filename):
-        return int(filename.stem.split('_')[-1])
-    
-    # Sort the files by their epoch.
-    model_filenames.sort(key = extract_epoch)
-
-    return str(model_filenames[-1])
+    model_files.sort()
+    return str(model_files[-1])

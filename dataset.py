@@ -1,232 +1,197 @@
+"""
+Dataset module for Movie Synopsis Generation.
+Handles loading movie data and creating PyTorch datasets.
+Title -> Synopsis generation from CSV dataset.
+"""
+
+import csv
+import re
 import torch
+from torch.utils.data import Dataset
+from pathlib import Path
+from typing import List, Dict, Any
 
-from torch.utils.data import Dataset as TorchDataset
-from datasets import Dataset as HFDataset
-from tokenizers import Tokenizer
-from translate.storage.tmx import tmxfile
 
-from typing import Any, Dict
-
-class BilingualDataset(TorchDataset):
+def clean_text(text: str) -> str:
     """
-    Wrapper class of Torch Dataset.
-    Has to have methods __init__, __len__ and __getitem__ to function properly.
+    Clean text by removing excess whitespace.
+    
+    Args:
+        text: Raw text.
+    
+    Returns:
+        Cleaned text with normalized whitespace.
     """
+    if not text:
+        return ""
+    
+    # Normalize line endings
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    
+    # Replace multiple spaces with single space
+    text = re.sub(r'[ \t]+', ' ', text)
+    
+    # Replace 3+ newlines with 2 newlines
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    
+    # Strip whitespace from each line
+    lines = [line.strip() for line in text.split('\n')]
+    text = '\n'.join(lines)
+    
+    return text.strip()
 
-    def __init__(
-            self, 
-            dataset: HFDataset, 
-            source_tokenizer: Tokenizer, 
-            target_tokenizer: Tokenizer, 
-            source_language: str, 
-            target_language: str, 
-            context_size: int
-        ) -> None:
-        """Initializing the BilingualDataset object.
 
-        Args:
-            dataset (HFDataset): 
-                HuggingFace dataset with columns id and translations.
-                    id is the number of the current row.
-                    translations is a dictionary with entries 'language': sentence,
-                    which has at least two different languages.
-            source_tokenizer (Tokenizer): Tokenizer for the source language.
-            target_tokenizer (Tokenizer): Tokenizer for the target language.
-            source_language (str): Source language for the translations.
-            target_language (str): Target language for the translations.
-            context_size (int): Maximum allowed length of a sentence (in either language).
+def load_movie_data(config) -> List[Dict[str, str]]:
+    """
+    Load movie dataset from CSV file with Title and PlotSummary columns.
+    
+    Args:
+        config: Configuration dictionary.
+    
+    Returns:
+        List of dictionaries with 'title' and 'synopsis' keys.
+    """
+    dataset_path = Path(config["dataset_path"])
+    
+    processed = []
+    
+    with open(dataset_path, 'r', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        
+        for row in reader:
+            title = clean_text(row.get("Title", ""))
+            synopsis = clean_text(row.get("PlotSummary", ""))
+            
+            # Skip if title or synopsis is empty/too short
+            if not title or not synopsis or len(synopsis) < 50:
+                continue
+            
+            processed.append({
+                "title": title,
+                "synopsis": synopsis
+            })
+            
+            # Limit movies if specified
+            max_movies = config.get("max_movies")
+            if max_movies and len(processed) >= max_movies:
+                break
+    
+    print(f"Loaded {len(processed)} movies from {dataset_path}")
+    
+    return processed
+
+
+class MovieSynopsisDataset(Dataset):
+    """Dataset for movie title to synopsis generation."""
+    
+    def __init__(self, data: List[Dict], tokenizer, context_size: int):
         """
-        super().__init__()
-
-        # Initializing context size.
+        Initialize the dataset.
+        
+        Args:
+            data: List of dictionaries with 'title' and 'synopsis' keys.
+            tokenizer: HuggingFace tokenizer for encoding text.
+            context_size: Maximum sequence length.
+        """
+        self.data = data
+        self.tokenizer = tokenizer
         self.context_size = context_size
-
-        # Initializing the dataset.
-        self.dataset = dataset
-
-        # Initializing the tokenizers.
-        self.source_tokenizer = source_tokenizer
-        self.target_tokenizer = target_tokenizer
-
-        # Initializing the languages.
-        self.source_language = source_language
-        self.target_language = target_language
-
-        # Initializing the start of sentence, end of sentence and padding tokens.
         
-        # Start of sentence token signifies the beginning of a sentence.
-        self.sos_token = torch.tensor([source_tokenizer.token_to_id('[SOS]')], dtype = torch.int64)
+        # Special token IDs
+        self.pad_token_id = tokenizer.token_to_id("[PAD]")
+        self.sos_token_id = tokenizer.token_to_id("[SOS]")
+        self.eos_token_id = tokenizer.token_to_id("[EOS]")
+        self.unk_token_id = tokenizer.token_to_id("[UNK]")
         
-        # End of sentence token signifies the end of a sentence.
-        self.eos_token = torch.tensor([source_tokenizer.token_to_id('[EOS]')], dtype = torch.int64)
-
-        # Padding token signifies the placeholder token for sentences shorter than context size, which fills the empty spaces.
-        self.pad_token = torch.tensor([source_tokenizer.token_to_id('[PAD]')], dtype = torch.int64)
-
-
+        # Create tensors for special tokens
+        self.sos_token = torch.tensor([self.sos_token_id], dtype=torch.int64)
+        self.eos_token = torch.tensor([self.eos_token_id], dtype=torch.int64)
+        self.pad_token = torch.tensor([self.pad_token_id], dtype=torch.int64)
+    
     def __len__(self) -> int:
-        """
-        Returns:
-            int: Number of sentences in the dataset.
-        """
-        return len(self.dataset)
+        return len(self.data)
     
-    
-    def __getitem__(
-            self, 
-            index: int
-        ) -> Dict[str, Any]:
-        """Gets the row from the dictionary at a specified index.
-
-        Args:
-            index (int): Index at which to return the element from the list.
-
-        Raises:
-            ValueError: _description_
-
-        Returns:
-            Dict[str, Any]: A dictionary with 7 fields:
-                encoder_input: 
-                    Input to be fed to the encoder. 
-                    Tensor of dimension (context_size)
-                decoder_input:
-                    Input to be fed to the decoder. 
-                    Tensor of dimension (context_size)
-                encoder_mask:
-                    Mask for the encoder, that will mask any padding tokens.
-                    Tensor of dimension (1, 1, context_size)
-                decoder_mask:
-                    Mask for the decoder, that will mask any padding tokens and won't allow predictions in the past.
-                    Tensor of dimension (1, context_size, context_size)
-                label:
-                    Expected model output.
-                    Tensor of dimension (context_size)
-                source_text:
-                    Sentence in the source language.
-                target_text:
-                    Sentence in the target language.
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
         """
-        # Get the index-th row of the dataset.
-        source_target_pair = self.dataset[index]
-
-        # Get the sentence in the source and target language.
-        source_text = source_target_pair['translation'][self.source_language]
-        target_text = source_target_pair['translation'][self.target_language]
-
-        # Number of tokens in sentences.
-        encoder_input_tokens = self.source_tokenizer.encode(source_text).ids
-        decoder_input_tokens = self.target_tokenizer.encode(target_text).ids
-
-        # Number of padding tokens for both sentences.
-        # Encoder already has len(encoder_input_tokens), SOS and EOS.
-        encoder_num_padding_tokens = self.context_size - len(encoder_input_tokens) - 2
-        # Decoder already has len(decoder_input_tokens), and:
-        #       SOS token for the input;
-        #       EOS token for the label.
-        decoder_num_padding_tokens = self.context_size - len(decoder_input_tokens) - 1
+        Get a single item from the dataset.
         
-        # Make sure the sentence isn't too long in either language.
-        if encoder_num_padding_tokens < 0 or decoder_num_padding_tokens < 0:
-            raise ValueError("Sentence is too long!")
+        Returns:
+            Dictionary with encoder_input, decoder_input, encoder_mask, 
+            decoder_mask, label, source_text (title), target_text (synopsis).
+        """
+        item = self.data[idx]
+        title = item["title"]
+        synopsis = item["synopsis"]
         
-        # Encoder input is [SOS] token_enc[1] token_enc[2] ... token_enc[K] [EOS] [PAD] [PAD] ... [PAD].
-        encoder_input = torch.cat(
-            [
-                self.sos_token,
-                torch.tensor(encoder_input_tokens, dtype = torch.int64),
-                self.eos_token,
-                torch.tensor([self.pad_token] * encoder_num_padding_tokens, dtype = torch.int64)
-            ],
-            dim = 0
-        )
-
-        # Decoder input is [SOS] token_dec[1] token_dec[2] ... token_dec[J] [PAD] [PAD] ... [PAD].
-        decoder_input = torch.cat(
-            [
-                self.sos_token,
-                torch.tensor(decoder_input_tokens, dtype = torch.int64),
-                torch.tensor([self.pad_token] * decoder_num_padding_tokens, dtype = torch.int64)
-            ],
-            dim = 0
-        )
-
-        # Label is token_dec[1] token_dec[2] ... token_dec[J] [EOS] [PAD] [PAD] ... [PAD].
-        label = torch.cat(
-            [
-                torch.tensor(decoder_input_tokens, dtype = torch.int64),
-                self.eos_token,
-                torch.tensor([self.pad_token] * decoder_num_padding_tokens, dtype = torch.int64)
-            ],
-            dim = 0
-        )
-
-        # Make sure the tensor dimensions are correct.
-        assert encoder_input.size(0) == self.context_size
-        assert decoder_input.size(0) == self.context_size
-        assert label.size(0) == self.context_size
-
-        # Return the appropriate values.
+        # Tokenize
+        title_tokens = self.tokenizer.encode(title).ids
+        synopsis_tokens = self.tokenizer.encode(synopsis).ids
+        
+        # Truncate if too long
+        max_title_tokens = self.context_size - 2  # Reserve space for SOS and EOS
+        max_synopsis_tokens = self.context_size - 1  # Reserve space for SOS or EOS
+        
+        if len(title_tokens) > max_title_tokens:
+            title_tokens = title_tokens[:max_title_tokens]
+        
+        if len(synopsis_tokens) > max_synopsis_tokens:
+            synopsis_tokens = synopsis_tokens[:max_synopsis_tokens]
+        
+        # Calculate padding needed
+        enc_num_padding = self.context_size - len(title_tokens) - 2
+        dec_num_padding = self.context_size - len(synopsis_tokens) - 1
+        
+        # Build encoder input: [SOS] + title + [EOS] + [PAD]...
+        encoder_input = torch.cat([
+            self.sos_token,
+            torch.tensor(title_tokens, dtype=torch.int64),
+            self.eos_token,
+            torch.tensor([self.pad_token_id] * enc_num_padding, dtype=torch.int64)
+        ])
+        
+        # Build decoder input: [SOS] + synopsis + [PAD]...
+        decoder_input = torch.cat([
+            self.sos_token,
+            torch.tensor(synopsis_tokens, dtype=torch.int64),
+            torch.tensor([self.pad_token_id] * dec_num_padding, dtype=torch.int64)
+        ])
+        
+        # Build label: synopsis + [EOS] + [PAD]...
+        label = torch.cat([
+            torch.tensor(synopsis_tokens, dtype=torch.int64),
+            self.eos_token,
+            torch.tensor([self.pad_token_id] * dec_num_padding, dtype=torch.int64)
+        ])
+        
+        # Ensure correct size
+        encoder_input = encoder_input[:self.context_size]
+        decoder_input = decoder_input[:self.context_size]
+        label = label[:self.context_size]
+        
+        # Create masks
+        encoder_mask = (encoder_input != self.pad_token_id).unsqueeze(0).unsqueeze(0).int()
+        decoder_mask = (decoder_input != self.pad_token_id).unsqueeze(0).int() & causal_mask(self.context_size)
+        
         return {
             "encoder_input": encoder_input,
             "decoder_input": decoder_input,
-            "encoder_mask": (encoder_input != self.pad_token).unsqueeze(0).unsqueeze(0).int(),
-            "decoder_mask": (decoder_input != self.pad_token).unsqueeze(0).int() & causal_mask(decoder_input.size(0)),
+            "encoder_mask": encoder_mask,
+            "decoder_mask": decoder_mask,
             "label": label,
-            "source_text" : source_text,
-            "target_text" : target_text
+            "source_text": title,
+            "target_text": synopsis
         }
 
-    
+
 def causal_mask(size: int) -> torch.Tensor:
     """
-    Generates a causal mask for the decoder. This is a triangular matrix that
-    has all ones as inputs which deals with decoder having access to words that
-    have not yet been translated.
-
+    Generate a causal mask for the decoder.
+    
     Args:
-        size (int): Size of the mask matrix.
-
+        size: Size of the square mask.
+    
     Returns:
-        torch.Tensor: Triangular matrix with all ones, of dimension (1, size, size).
+        Lower triangular boolean mask of shape (1, size, size).
     """
-    mask = torch.triu(torch.ones(1, size, size), diagonal = 1).type(torch.int)
+    mask = torch.triu(torch.ones(1, size, size), diagonal=1).type(torch.int)
     return mask == 0
-
-
-def load_data(
-        source_language: str, 
-        target_language: str
-    ) -> HFDataset:
-    """
-    Translates the .tmx file into a HFDataset with given languages.
-
-    Args:
-        source_language (str): Original language of the dataset.
-        target_language (str): Translated language of the dateset.
-
-    Returns:
-        HFDataset: HuggingFace dataset with columns id and translations.
-                    id - the number of the current row.
-                    translations - a dictionary with entries 'language': sentence,
-                    which has at least two different languages.
-    """
-    # Open the tmx file.
-    with open(f"{source_language}-{target_language}.tmx", "rb") as fin:
-        tmx_file = tmxfile(fin, "en", "sr_Cyrl")
-
-    # Define the data in the HuggingFace standard.
-    data = {'id' : [], 'translation': []}
-    i = 0
-
-    # Iterate through the file and add the rows one by one.
-    for item in tmx_file.unit_iter():
-
-        data["id"].append(str(i))
-        i = i + 1
-
-        data["translation"].append({f"{source_language}": item.source.strip('"\n').lower(), f"{target_language}": item.target.strip('"\n').lower()})
-
-    # Define the HuggingFace standard dataset.
-    dataset = HFDataset.from_dict(data)
-
-    return dataset

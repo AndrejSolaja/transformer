@@ -1,274 +1,459 @@
-# Torch stuff
+"""
+Training script for Movie Synopsis Generator.
+Trains a Transformer model to generate synopsis from movie names.
+"""
+
+# Torch
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-# Other files stuff
-from dataset import BilingualDataset, load_data
-from model import get_model
+# Local modules
+from dataset import load_movie_data, MovieSynopsisDataset, causal_mask
+from model import build_transformer
 from config import get_weights_file_path, get_latest_weights, get_config
-from test import run_validation, run_validation_teacher_forcing, run_validation_visualization, run_test, translate_sentence
 
-# HuggingFace stuff
+# HuggingFace tokenizers
 from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from tokenizers.trainers import WordLevelTrainer
-from tokenizers.pre_tokenizers import Whitespace, CharDelimiterSplit, Punctuation
-from datasets import Dataset as HFDataset
+from tokenizers.models import BPE
+from tokenizers.trainers import BpeTrainer
+from tokenizers.pre_tokenizers import Whitespace
 
-# Metrics stuff
-import warnings
-
-# Easy access stuff
+# Utils
 from pathlib import Path
 from tqdm import tqdm
-
-# Set the random seed for this project, for reproducibility.
 import random
-SEED = get_config()["seed"]
+
+
+# Set random seeds for reproducibility
+config = get_config()
+SEED = config.get("seed", 42)
 torch.manual_seed(SEED)
 random.seed(SEED)
 
-            
-def get_all_sentences(
-        dataset: HFDataset,
-        language: str
-    ):
+
+def get_all_texts(data):
+    """Yield all texts from dataset for tokenizer training."""
+    for item in data:
+        yield item["title"]
+        yield item["synopsis"]
+
+
+def get_or_build_tokenizer(config, data):
     """
-    Yields elements of the provided dataset.
-
+    Build or load BPE tokenizer from all texts in dataset.
+    
     Args:
-        dataset (HFDataset): Dataset to iterate through.
-        language (str): Language given as a language code, present in the dataset.
-
-    Yields:
-        str: Sentence from the dataset in the provided language.
-    """
-    for item in dataset:
-        yield item['translation'][language]
-        
-
-def get_or_build_tokenizer(
-        config, 
-        dataset: HFDataset, 
-        language: str,
-        force_rewrite: bool = False,
-        min_frequency: int = 5,
-        vocab_size: int = 1000000
-    ) -> Tokenizer:
-    """ 
-    If the path to tokenizer file is not specified in the config, or if
-    we force rewrite, then build a tokenizer from scratch.
-    Else, get the tokenizer from the specified file.
-
-    Args:
-        config: A config file.
-        dataset (HFDataset): HuggingFace dataset of translations to build the tokenizer from.
-        language (str): Language from the dataset for the tokenizer.
-        force_rewrite (bool): If the function should disregard the config file.
-        min_frequency (int): Minimum frequency of a word in the dataset to add it to the vocabulary.
-        vocab_size (int): Maximum size of the vocabulary.
-
+        config: Configuration dictionary.
+        data: List of movie data dictionaries.
+    
     Returns:
-        Tokenizer: A tokenizer for the specified language built from a vocabulary formed by sentences from the dataset.
+        Trained tokenizer.
     """
-    # Get the path from config.
-    tokenizer_path = Path(config['tokenizer_file'].format(language))
-
-    # If such a path doesn't exist, or we force the rewrite, then build the tokenizer.
-    if not Path.exists(tokenizer_path) or force_rewrite:
-
-        # Initialize the tokenizer with the unknown token [UNK].
-        # This tokenizer will consider full words to be tokens.
-        tokenizer = Tokenizer(WordLevel(unk_token = '[UNK]'))
-        tokenizer.pre_tokenizer = CharDelimiterSplit(' ')
-
-        # Build a trainer with the specified special tokens, and parameters for minimum frequency and vocabulary size.
-        trainer = WordLevelTrainer(
-            special_tokens = ["[UNK]", "[PAD]", "[SOS]", "[EOS]"], 
-            min_frequency = min_frequency, 
-            vocab_size = vocab_size
-            )
-        
-        # Train the tokenizer on the dataset in the given language.
-        tokenizer.train_from_iterator(get_all_sentences(dataset, language), trainer = trainer)
-
-        # Save the tokenizer to file.
+    tokenizer_path = Path(config["tokenizer_file"])
+    
+    if not tokenizer_path.exists():
+        print("Building new BPE tokenizer...")
+        tokenizer = Tokenizer(BPE(unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        trainer = BpeTrainer(
+            special_tokens=["[UNK]", "[PAD]", "[SOS]", "[EOS]"],
+            min_frequency=config.get("min_frequency", 2),
+            vocab_size=config.get("vocab_size", 10000)
+        )
+        tokenizer.train_from_iterator(get_all_texts(data), trainer=trainer)
         tokenizer.save(str(tokenizer_path))
-
-    # Get the tokenizer from file.
-    else: 
+        print(f"Tokenizer saved to {tokenizer_path}")
+    else:
+        print(f"Loading tokenizer from {tokenizer_path}")
         tokenizer = Tokenizer.from_file(str(tokenizer_path))
-
-    # Return the tokenizer and print the number of tokens in it.
-    print(f"Number of tokens in {language} is {tokenizer.get_vocab_size()}.")
+    
+    print(f"Vocabulary size: {tokenizer.get_vocab_size()}")
     return tokenizer
+
+
+def get_model(config, vocab_size):
+    """
+    Build transformer model for synopsis generation.
+    
+    Args:
+        config: Configuration dictionary.
+        vocab_size: Size of the vocabulary.
+    
+    Returns:
+        Initialized Transformer model.
+    """
+    model = build_transformer(
+        source_vocab_size=vocab_size,
+        target_vocab_size=vocab_size,
+        source_context_size=config["context_size"],
+        target_context_size=config["context_size"],
+        model_dimension=config.get("model_dimension", 256),
+        number_of_blocks=config.get("number_of_blocks", 4),
+        heads=config.get("heads", 8),
+        dropout=config.get("dropout", 0.1),
+        feed_forward_dimension=config.get("feed_forward_dimension", 1024)
+    )
+    return model
 
 
 def get_dataset(config):
     """
-    Initializes the training and validation datasets.
-    Initializes the tokenizers in each language.
-
+    Load data and create train/val dataloaders.
+    
     Args:
-        config: A config file.
-
+        config: Configuration dictionary.
+    
     Returns:
-        DataLoader: Training dataset dataloader.
-        DataLoader: Validation dataset dataloader.
-        Tokenizer: Source language tokenizer.
-        Tokenizer: Target language tokenizer.
+        train_dataloader, val_dataloader, tokenizer
     """
-    # Load the data from the .tmx file.
-    dataset_raw = load_data(config['source_language'], config['target_language'])
+    # Load movie data
+    print(f"Loading dataset from {config['dataset_path']}...")
+    data = load_movie_data(config)
+    print(f"Loaded {len(data)} movies")
+    
+    # Build tokenizer
+    tokenizer = get_or_build_tokenizer(config, data)
+    
+    # Split data (90% train, 10% validation)
+    train_size = int(0.9 * len(data))
+    train_data = data[:train_size]
+    val_data = data[train_size:]
+    
+    print(f"Training samples: {len(train_data)}, Validation samples: {len(val_data)}")
+    
+    # Create datasets
+    train_dataset = MovieSynopsisDataset(train_data, tokenizer, config["context_size"])
+    val_dataset = MovieSynopsisDataset(val_data, tokenizer, config["context_size"])
+    
+    # Create dataloaders
+    train_dataloader = DataLoader(
+        train_dataset,
+        batch_size=config["batch_size"],
+        shuffle=True,
+        num_workers=0
+    )
+    
+    val_dataloader = DataLoader(
+        val_dataset,
+        batch_size=1,
+        shuffle=False,
+        num_workers=0
+    )
+    
+    return train_dataloader, val_dataloader, tokenizer
 
-    # Initialize the training, validation and test dataset sizes.
-    dataset_size = len(dataset_raw)
-    train_dataset_size = int(0.9 * dataset_size)
-    validation_dataset_size = int(0.08 * dataset_size)
-    test_dataset_size = dataset_size - train_dataset_size - validation_dataset_size
 
-    # Split the data into datasets.
-    training_dataset_raw, validation_dataset_raw, test_dataset_raw = random_split(dataset_raw, [train_dataset_size, validation_dataset_size, test_dataset_size])
+def generate_synopsis(model, encoder_input, encoder_mask, tokenizer, max_len, device, temperature=0.8, top_k=50, repetition_penalty=1.2):
+    """
+    Generate synopsis autoregressively with temperature and top-k sampling.
+    
+    Args:
+        model: Trained transformer model.
+        encoder_input: Encoded movie name tensor.
+        encoder_mask: Encoder attention mask.
+        tokenizer: Tokenizer for decoding.
+        max_len: Maximum generation length.
+        device: Torch device.
+        temperature: Sampling temperature (higher = more random, lower = more focused).
+        top_k: Only sample from top k tokens (0 = greedy).
+        repetition_penalty: Penalty for repeating tokens (1.0 = no penalty, >1.0 = discourage repeats).
+    
+    Returns:
+        Generated token tensor.
+    """
+    sos_token_id = tokenizer.token_to_id("[SOS]")
+    eos_token_id = tokenizer.token_to_id("[EOS]")
+    
+    # Encode the movie name
+    encoder_output = model.encode(encoder_input, encoder_mask)
+    
+    # Start with SOS token
+    decoder_input = torch.tensor([[sos_token_id]], dtype=torch.int64, device=device)
+    
+    while decoder_input.size(1) < max_len:
+        # Create decoder mask
+        decoder_mask = causal_mask(decoder_input.size(1)).type_as(encoder_mask).to(device)
+        
+        # Decode
+        out = model.decode(encoder_output, encoder_mask, decoder_input, decoder_mask)
+        
+        # Project to get logits
+        logits = model.project(out[:, -1])
+        
+        # Apply repetition penalty - reduce logits for already generated tokens
+        if repetition_penalty != 1.0:
+            for token_id in decoder_input[0].tolist():
+                if logits[0, token_id] > 0:
+                    logits[0, token_id] /= repetition_penalty
+                else:
+                    logits[0, token_id] *= repetition_penalty
+        
+        # Apply temperature
+        if temperature > 0:
+            logits = logits / temperature
+            
+            # Top-k filtering
+            if top_k > 0:
+                top_k_values, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                min_top_k = top_k_values[:, -1].unsqueeze(-1)
+                logits = torch.where(logits < min_top_k, torch.full_like(logits, float('-inf')), logits)
+            
+            # Sample from distribution
+            probs = torch.softmax(logits, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1).squeeze(-1)
+        else:
+            # Greedy decoding
+            _, next_token = torch.max(logits, dim=1)
+        
+        # Append to decoder input
+        decoder_input = torch.cat([
+            decoder_input,
+            next_token.unsqueeze(0)
+        ], dim=1)
+        
+        # Stop if EOS
+        if next_token.item() == eos_token_id:
+            break
+    
+    return decoder_input
 
-    source_tokenizer = get_or_build_tokenizer(config, training_dataset_raw, config['source_language'], force_rewrite = True)
-    target_tokenizer = get_or_build_tokenizer(config, training_dataset_raw, config['target_language'], force_rewrite = True)
 
-    # Define the BilingualDataset objects for the training and validation datasets.
-    training_dataset = BilingualDataset(training_dataset_raw, source_tokenizer, target_tokenizer, config['source_language'], config['target_language'], config['context_size'])
-    validation_dataset = BilingualDataset(validation_dataset_raw, source_tokenizer, target_tokenizer, config['source_language'], config['target_language'], config['context_size'])
-    test_dataset = BilingualDataset(test_dataset_raw, source_tokenizer, target_tokenizer, config['source_language'], config['target_language'], config['context_size'])
-
-    # Calculate the maximum lengths of the sentences in training dataset.
-    # Only for testing purposes.
-    max_len_source = 0
-    max_len_target = 0
-    for item in dataset_raw:
-        source_ids = source_tokenizer.encode(item['translation'][config['source_language']]).ids
-        target_ids = target_tokenizer.encode(item['translation'][config['target_language']]).ids
-        max_len_source = max(max_len_source, len(source_ids))
-        max_len_target = max(max_len_target, len(target_ids))
-
-    print(f"Max length of source sentence: {max_len_source}")
-    print(f"Max length of target sentence: {max_len_target}")
-
-    # Define the DataLoader objects for training and validation datasets.
-    training_dataloader = DataLoader(training_dataset, batch_size = config['batch_size'], shuffle = True)
-    validation_dataloader = DataLoader(validation_dataset, batch_size = config['batch_size'], shuffle = True)
-    test_dataloader = DataLoader(test_dataset, batch_size = 1, shuffle = True)
-
-    return training_dataloader, validation_dataloader, test_dataloader, source_tokenizer, target_tokenizer
+def validate(model, val_dataloader, tokenizer, config, device, writer, epoch):
+    """
+    Run validation and generate sample outputs.
+    
+    Args:
+        model: Transformer model.
+        val_dataloader: Validation dataloader.
+        tokenizer: Tokenizer.
+        config: Configuration.
+        device: Torch device.
+        writer: TensorBoard writer.
+        epoch: Current epoch number.
+    """
+    model.eval()
+    console_width = 80
+    
+    print("\n" + "=" * console_width)
+    print(f"VALIDATION - Epoch {epoch}")
+    print("=" * console_width)
+    
+    with torch.no_grad():
+        for i, batch in enumerate(val_dataloader):
+            if i >= 3:  # Show 3 examples
+                break
+            
+            encoder_input = batch["encoder_input"].to(device)
+            encoder_mask = batch["encoder_mask"].to(device)
+            
+            # Generate synopsis
+            generated = generate_synopsis(
+                model, encoder_input, encoder_mask,
+                tokenizer, config["context_size"], device
+            )
+            
+            # Decode texts
+            source_title = batch["source_text"][0]
+            target_synopsis = batch["target_text"][0]
+            generated_text = tokenizer.decode(generated.squeeze().tolist())
+            
+            # Clean up generated text
+            generated_text = generated_text.replace("[SOS]", "").replace("[EOS]", "").replace("[PAD]", "").strip()
+            
+            print("-" * console_width)
+            print(f"Title: {source_title}")
+            print(f"Target: {target_synopsis[:150]}...")
+            print(f"Generated: {generated_text[:150]}...")
+    
+    print("=" * console_width + "\n")
 
 
 def train_model(config):
     """
-    Train the transformer model with the given parameters.
-
+    Main training loop.
+    
     Args:
-        config: A config file.
+        config: Configuration dictionary.
     """
-    # Use cuda if possible, otherwise use cpu.
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f'Using device {device}.')
-
-    # Make the folder for the model weights.
-    Path(config['model_folder']).mkdir(parents = True, exist_ok = True)
-
-    # Get the datasets and define the model.
-    training_dataloader, validation_dataloader, test_dataloader, source_tokenizer, target_tokenizer = get_dataset(config)
-    model = get_model(config, source_tokenizer.get_vocab_size(), target_tokenizer.get_vocab_size()).to(device)
-
-    # Initialize the writer to visualize data.
-    writer = SummaryWriter(config['experiment_name'])
-
-    # Initialize the Adam optimizer.
-    # Adjusts the learning rate as the model trains.
-    optimizer = torch.optim.Adam(model.parameters(), lr = config['learning_rate'], eps = 1e-9)
-
-    # Load a pretrained model if defined and if it exists.
+    # Setup device
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+    
+    if device.type == "cuda":
+        print(f"GPU: {torch.cuda.get_device_name(0)}")
+    
+    # Create model folder
+    Path(config["model_folder"]).mkdir(parents=True, exist_ok=True)
+    
+    # Load data
+    train_dataloader, val_dataloader, tokenizer = get_dataset(config)
+    
+    # Build model
+    vocab_size = tokenizer.get_vocab_size()
+    model = get_model(config, vocab_size).to(device)
+    
+    # Count parameters
+    total_params = sum(p.numel() for p in model.parameters())
+    print(f"Model parameters: {total_params:,}")
+    
+    # Tensorboard
+    writer = SummaryWriter(config["experiment_name"])
+    
+    # Optimizer and loss
+    optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"], eps=1e-9)
+    
+    pad_token_id = tokenizer.token_to_id("[PAD]")
+    loss_fn = nn.CrossEntropyLoss(ignore_index=pad_token_id, label_smoothing=0.1).to(device)
+    
+    # Resume from checkpoint if available
     initial_epoch = 0
     global_step = 0
-    preload = config['preload']
-    model_filename = get_latest_weights(config) if preload == 'latest' else get_weights_file_path(config, preload) if preload else None
-
-    if model_filename:
-        print(f"Preloading model {model_filename}.")
-        state = torch.load(model_filename)
-        optimizer.load_state_dict(state['optimizer_state_dict'])
-        model.load_state_dict(state['model_state_dict'])
-        initial_epoch = state['epoch'] + 1
-        global_step = state['global_step']
+    
+    preload = config.get("preload", None)
+    if preload == "latest":
+        model_filename = get_latest_weights(config)
+    elif preload:
+        model_filename = get_weights_file_path(config, preload)
     else:
-        print("No model to preload, starting from the beginning.")
-
-    # Define the loss function.
-    loss_function = nn.CrossEntropyLoss(ignore_index = source_tokenizer.token_to_id('[PAD]'), label_smoothing = 0.1).to(device)
-
-    # Run the epochs.
-    for epoch in range(initial_epoch, config['num_epochs']):
+        model_filename = None
+    
+    if model_filename and Path(model_filename).exists():
+        print(f"Loading model from {model_filename}")
+        state = torch.load(model_filename, map_location=device)
+        model.load_state_dict(state["model_state_dict"])
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        initial_epoch = state["epoch"] + 1
+        global_step = state.get("global_step", 0)
+    else:
+        print("Starting training from scratch")
+    
+    # Training loop
+    for epoch in range(initial_epoch, config["num_epochs"]):
+        model.train()
+        batch_iterator = tqdm(train_dataloader, desc=f"Epoch {epoch:02d}")
         
-        # Create a batch iterator and iterate through the batches.
-        batch_iterator = tqdm(training_dataloader, desc = f"Processing epoch {epoch:02d}")
+        epoch_loss = 0
         for batch in batch_iterator:
-
-            # Put the model in the training state.
-            model.train()
-
-            # Move the tensors to the device.
-            encoder_input = batch['encoder_input'].to(device)
-            decoder_input = batch['decoder_input'].to(device)
-            encoder_mask = batch['encoder_mask'].to(device)
-            decoder_mask = batch['decoder_mask'].to(device)
-
-            # Calculate the outputs of the model for this batch.
+            encoder_input = batch["encoder_input"].to(device)
+            decoder_input = batch["decoder_input"].to(device)
+            encoder_mask = batch["encoder_mask"].to(device)
+            decoder_mask = batch["decoder_mask"].to(device)
+            label = batch["label"].to(device)
+            
+            # Forward pass
             encoder_output = model.encode(encoder_input, encoder_mask)
             decoder_output = model.decode(encoder_output, encoder_mask, decoder_input, decoder_mask)
-            transformer_output = model.project(decoder_output)
-
-            label = batch['label'].to(device)
-
-            # Calculate the loss, comparing the output of the model to the expected output (label)
-            loss = loss_function(transformer_output.view(-1, target_tokenizer.get_vocab_size()), label.view(-1))
-            batch_iterator.set_postfix({"loss": f"{loss.item():6.3f}"})
-
-            # Add loss to the tensorboard.
-            writer.add_scalar('train_loss', loss.item(), global_step)
-            writer.flush()
-
-            # Calculate the gradient.
-            loss.backward()
-
-            # Adjust the learning rate.
-            optimizer.step()
-            optimizer.zero_grad()
-
-            # Adjust the global step.
-            global_step += 1
-
-        # Run the validation at the end of every epoch.
-        run_validation_visualization(model, validation_dataloader, source_tokenizer, target_tokenizer, config['context_size'], device, lambda msg: batch_iterator.write(msg), writer, global_step, number_examples = 1)
-        # run_validation_teacher_forcing(model, validation_dataloader, loss_function, target_tokenizer, device)
-        run_validation(model, validation_dataloader, loss_function, target_tokenizer, device)
-
-        # Save weights at certain 'milestone' epochs.
-        model_filename = get_weights_file_path(config, f'{epoch:02d}')
-        if epoch % 10 == 9 or epoch == 0 or epoch == config['num_epochs'] - 1:
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'global_step': global_step
-            }, model_filename)
+            proj_output = model.project(decoder_output)
             
-    # Run the validation at the end of training.
-    run_validation_visualization(model, validation_dataloader, source_tokenizer, target_tokenizer, config['context_size'], device, lambda msg: batch_iterator.write(msg), writer, global_step, number_examples = 50)
-    run_test(test_dataloader)
+            # Loss
+            loss = loss_fn(proj_output.view(-1, vocab_size), label.view(-1))
+            epoch_loss += loss.item()
+            
+            batch_iterator.set_postfix({"loss": f"{loss.item():.4f}"})
+            
+            # Backward pass
+            loss.backward()
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            
+            # Log to tensorboard
+            writer.add_scalar("train/loss", loss.item(), global_step)
+            global_step += 1
+        
+        avg_loss = epoch_loss / len(train_dataloader)
+        print(f"Epoch {epoch} - Average Loss: {avg_loss:.4f}")
+        writer.add_scalar("train/epoch_loss", avg_loss, epoch)
+        
+        # Validation
+        validate(model, val_dataloader, tokenizer, config, device, writer, epoch)
+        
+        # Save checkpoint every 5 epochs and at the last epoch
+        if epoch % 5 == 0 or epoch == config["num_epochs"] - 1:
+            model_filename = get_weights_file_path(config, f"{epoch:02d}")
+            torch.save({
+                "epoch": epoch,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "global_step": global_step
+            }, model_filename)
+            print(f"Saved checkpoint: {model_filename}")
+    
+    writer.close()
+    print("Training complete!")
+
+
+def generate_from_title(movie_title: str, model_path: str = None, temperature: float = 0.8, top_k: int = 50, repetition_penalty: float = 1.2) -> str:
+    """
+    Generate synopsis for a given movie title.
+    
+    Args:
+        movie_title: Title of the movie.
+        model_path: Path to model checkpoint (uses latest if None).
+        temperature: Sampling temperature (0.8 default, higher = more random).
+        top_k: Only sample from top k tokens (50 default).
+        repetition_penalty: Penalty for repeating tokens (1.2 default, 1.0 = no penalty).
+    
+    Returns:
+        Generated synopsis string.
+    """
+    config = get_config()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    
+    # Load tokenizer
+    tokenizer_path = Path(config["tokenizer_file"])
+    if not tokenizer_path.exists():
+        raise FileNotFoundError(f"Tokenizer not found at {tokenizer_path}. Train the model first.")
+    
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    vocab_size = tokenizer.get_vocab_size()
+    
+    # Load model
+    if model_path is None:
+        model_path = get_latest_weights(config)
+    
+    if model_path is None:
+        raise FileNotFoundError("No trained model found. Train the model first.")
+    
+    model = get_model(config, vocab_size).to(device)
+    state = torch.load(model_path, map_location=device)
+    model.load_state_dict(state["model_state_dict"])
+    model.eval()
+    
+    # Prepare input
+    sos_token_id = tokenizer.token_to_id("[SOS]")
+    eos_token_id = tokenizer.token_to_id("[EOS]")
+    pad_token_id = tokenizer.token_to_id("[PAD]")
+    
+    title_tokens = tokenizer.encode(movie_title).ids
+    
+    # Build encoder input: [SOS] + title + [EOS] + [PAD]...
+    enc_padding = config["context_size"] - len(title_tokens) - 2
+    if enc_padding < 0:
+        title_tokens = title_tokens[:config["context_size"] - 2]
+        enc_padding = 0
+    
+    encoder_input = torch.cat([
+        torch.tensor([sos_token_id]),
+        torch.tensor(title_tokens, dtype=torch.int64),
+        torch.tensor([eos_token_id]),
+        torch.tensor([pad_token_id] * enc_padding)
+    ]).unsqueeze(0).to(device)
+    
+    encoder_mask = (encoder_input != pad_token_id).unsqueeze(0).unsqueeze(0).int().to(device)
+    
+    # Generate
+    with torch.no_grad():
+        generated = generate_synopsis(model, encoder_input, encoder_mask, tokenizer, config["context_size"], device, temperature, top_k, repetition_penalty)
+    
+    # Decode and clean up
+    synopsis = tokenizer.decode(generated.squeeze().tolist())
+    synopsis = synopsis.replace("[SOS]", "").replace("[EOS]", "").replace("[PAD]", "").strip()
+    
+    return synopsis
 
 
 if __name__ == "__main__":
-    warnings.filterwarnings('ignore')
     config = get_config()
     train_model(config)
-
-    print(translate_sentence("President Vučić met with the Chinese representatives to discuss international relations."))
