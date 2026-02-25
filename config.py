@@ -10,7 +10,7 @@ def get_config():
     return {
         # Training parameters
         "batch_size": 8,
-        "num_epochs": 60,
+        "num_epochs": 50,
         "learning_rate": 1e-4,
         
         # Model architecture
@@ -23,12 +23,12 @@ def get_config():
         
         # Tokenizer settings
         "min_frequency": 2,
-        "vocab_size": 15000,
+        "vocab_size": 30000,
         
         # Paths
         "model_folder": "weights",
         "model_basename": "movie_synopsis_",
-        "preload": None,               # Set to "latest" or epoch number to resume
+        "preload": "latest",               # Set to "latest" or epoch number to resume
         "tokenizer_file": "tokenizer.json",
         "experiment_name": "runs/movie_synopsis",
         

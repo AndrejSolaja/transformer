@@ -223,9 +223,9 @@ class FeedForwardBlock(nn.Module):
     def forward(self, x):
         """
         Apply the feed forward to the given input.
-        FNN(x) = ReLU(xW_1 + b_1)W_2 + b_2
+        FNN(x) = GELU(xW_1 + b_1)W_2 + b_2
         """
-        return self.linear_2(self.dropout(torch.relu(self.linear_1(x))))
+        return self.linear_2(self.dropout(torch.nn.functional.gelu(self.linear_1(x))))
     
     
 class ResidualConnection(nn.Module):
@@ -398,8 +398,8 @@ class ProjectionLayer(nn.Module):
         self.proj = nn.Linear(model_dimension, vocab_size)
 
     def forward(self, x):
-        """Convert the input to a vector of probabilities."""
-        return torch.log_softmax(self.proj(x), dim = -1)
+        """Project hidden states to vocabulary logits (raw, unnormalized scores)."""
+        return self.proj(x)
     
     
 class Transformer(nn.Module):
