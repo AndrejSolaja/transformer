@@ -10,9 +10,9 @@ Usage:
 import argparse
 from train import generate_from_title
 from config import get_latest_weights, get_config
+import torch
 
 # For metrics
-from torchmetrics.text.bleu import BLEUScore
 from torchmetrics.text.wer import WordErrorRate
 from torchmetrics.text.cer import CharErrorRate
 import csv
@@ -80,10 +80,9 @@ def main():
             return
         print(f"Using model: {model_path}")
         print(f"Evaluating all titles in {dataset_path}")
-        bleu_metric = BLEUScore()
         wer_metric = WordErrorRate()
         cer_metric = CharErrorRate()
-        bleu_scores, wers, cers = [], [], []
+        wers, cers, cosine_similarities = [], [], []
         n = 0
         with open(dataset_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
@@ -97,25 +96,55 @@ def main():
                 except Exception as e:
                     print(f"Error generating for '{title}': {e}")
                     continue
+
                 # Metrics expect lists of strings
-                bleu = bleu_metric([generated], [reference])
                 wer = wer_metric([generated], [reference])
                 cer = cer_metric([generated], [reference])
-                bleu_scores.append(bleu.item())
+
+                # Updated cosine similarity calculation using masking
+                def compute_cosine_similarity(text1, text2):
+                    # Convert texts to tensors
+                    vec1 = torch.tensor([ord(c) for c in text1], dtype=torch.float32)
+                    vec2 = torch.tensor([ord(c) for c in text2], dtype=torch.float32)
+
+                    # Create masks for valid elements
+                    len1, len2 = len(vec1), len(vec2)
+                    max_len = max(len1, len2)
+                    mask1 = torch.cat([torch.ones(len1), torch.zeros(max_len - len1)])
+                    mask2 = torch.cat([torch.ones(len2), torch.zeros(max_len - len2)])
+
+                    # Pad vectors to the same length
+                    vec1 = torch.cat([vec1, torch.zeros(max_len - len1)])
+                    vec2 = torch.cat([vec2, torch.zeros(max_len - len2)])
+
+                    # Apply masks
+                    vec1 *= mask1
+                    vec2 *= mask2
+
+                    # Compute cosine similarity
+                    dot_product = torch.dot(vec1, vec2)
+                    norm1 = torch.norm(vec1)
+                    norm2 = torch.norm(vec2)
+                    return (dot_product / (norm1 * norm2)).item()
+
+                cosine_sim = compute_cosine_similarity(generated, reference)
+
                 wers.append(wer.item())
                 cers.append(cer.item())
+                cosine_similarities.append(cosine_sim)
+
                 n += 1
                 print("-"*40)
                 print(f"Title: {title}")
                 print(f"Reference: {reference[:120]}...")
                 print(f"Generated: {generated[:120]}...")
-                print(f"BLEU: {bleu:.4f} | WER: {wer:.4f} | CER: {cer:.4f}")
+                print(f"WER: {wer:.4f} | CER: {cer:.4f} | Cosine Similarity: {cosine_sim:.4f}")
                 if n >= 100:
                     print("(Stopping after 100 for demo. Remove this limit for full dataset.)")
                     break
-        if bleu_scores:
+        if wers:
             print("="*40)
-            print(f"Avg BLEU: {sum(bleu_scores)/len(bleu_scores):.4f} | Avg WER: {sum(wers)/len(wers):.4f} | Avg CER: {sum(cers)/len(cers):.4f}")
+            print(f"Avg WER: {sum(wers)/len(wers):.4f} | Avg CER: {sum(cers)/len(cers):.4f} | Avg Cosine Similarity: {sum(cosine_similarities)/len(cosine_similarities):.4f}")
             print("="*40)
         else:
             print("No valid samples found for evaluation.")

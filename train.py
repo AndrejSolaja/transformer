@@ -119,9 +119,6 @@ def get_dataset(config):
     # Build tokenizer
     tokenizer = get_or_build_tokenizer(config, data)
     
-    # Shuffle data before splitting to avoid era/genre bias
-    random.shuffle(data)
-    
     # Split data (90% train, 10% validation)
     train_size = int(0.9 * len(data))
     train_data = data[:train_size]
@@ -353,6 +350,7 @@ def train_model(config):
     writer = SummaryWriter(config["experiment_name"])
     
     # Optimizer and loss
+    # Not sure how eps works exactly
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"], eps=1e-9)
     
     # Learning rate scheduler: linear warmup + cosine decay
